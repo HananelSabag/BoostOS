@@ -96,7 +96,12 @@ public sealed record MatchReport(
     public double? GpuPowerMax { get; init; }
     /// <summary>What Game Mode closed and quieted during this session.</summary>
     public IReadOnlyList<string>? GameModeActions { get; init; }
+    /// <summary>Apps Game Mode held to one core, with their CPU share before and a minute after.</summary>
+    public IReadOnlyList<TamedApp>? Tamed { get; init; }
 }
+
+/// <summary>An app held to one core during a game: its share of the whole CPU when held, and a minute later.</summary>
+public sealed record TamedApp(string Name, double BeforePct, double? AfterPct);
 
 public sealed record SessionPoint(double Seconds, double? GpuTemp, double? GpuUtil, ulong? ClockReasons)
 {

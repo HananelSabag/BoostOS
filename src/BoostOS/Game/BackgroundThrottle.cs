@@ -15,7 +15,15 @@ internal static class BackgroundThrottle
     {
         /// <summary>Lowered because it was measured working hard, not because it is on the known list.</summary>
         public bool Busy { get; init; }
+        /// <summary>Held to one core because efficiency mode alone didn't stop it: the affinity it had, to give back.</summary>
+        public long? OldAffinity { get; init; }
+        /// <summary>Its share of the whole CPU when it was held to one core, and the share a minute later.</summary>
+        public double? TamedFrom { get; init; }
+        public double? TamedTo { get; init; }
     }
+
+    /// <summary>One process and its share of the whole CPU (all cores) since the last look.</summary>
+    public sealed record Load(ProcessInfo.Entry Entry, double Share);
 
     // Heavy apps people leave open while they play. Lower case, without ".exe".
     internal static readonly HashSet<string> Targets =
@@ -49,6 +57,8 @@ internal static class BackgroundThrottle
     [DllImport("kernel32.dll")] private static extern uint GetPriorityClass(IntPtr process);
     [DllImport("kernel32.dll")] private static extern bool SetPriorityClass(IntPtr process, uint priority);
     [DllImport("kernel32.dll")] private static extern bool SetProcessInformation(IntPtr process, int infoClass, ref PowerThrottlingState info, int size);
+    [DllImport("kernel32.dll")] private static extern bool GetProcessAffinityMask(IntPtr process, out IntPtr processMask, out IntPtr systemMask);
+    [DllImport("kernel32.dll")] private static extern bool SetProcessAffinityMask(IntPtr process, IntPtr mask);
 
     // Never lowered even when measured busy: anything that plays or carries sound and voice, records or streams the
     // screen, drives controllers or lighting, remote desktop, and the launchers and overlays games rely on.
@@ -100,14 +110,11 @@ internal static class BackgroundThrottle
     }
 
     /// <summary>
-    /// Lowers apps measured working hard since the last look: any app of this user that took <paramref name="minShare"/>%
-    /// or more of the whole CPU, whatever it is, except the game, Windows' own programs and everything in NeverBusy.
+    /// Every process's share of the whole CPU since the last look, and a new starting line. Null when there is no
+    /// starting line yet or the last look was under 10 seconds ago (too short to call anything busy).
     /// </summary>
-    /// <param name="lower">How to lower one process; a dry run passes one that only records (--busy-test).</param>
-    public static List<Throttled> ApplyBusy(IEnumerable<string> gameProcesses, IReadOnlyCollection<Throttled> already, double minShare = 2,
-        Func<ProcessInfo.Entry, Throttled?>? lower = null)
+    public static List<Load>? Measure()
     {
-        lower ??= Lower;
         var snapshot = ProcessInfo.Snapshot();
         var now = System.Diagnostics.Stopwatch.GetTimestamp();
         Dictionary<(int, long), long>? before;
@@ -119,27 +126,119 @@ internal static class BackgroundThrottle
             baseline = snapshot.ToDictionary(e => (e.Pid, e.CreateTime), e => e.CpuTime);
             baselineAt = now;
         }
-        if (before is null) return [];
+        if (before is null) return null;
         var elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(since, now);
-        if (elapsed < TimeSpan.FromSeconds(10)) return []; // too short to call anything busy
+        if (elapsed < TimeSpan.FromSeconds(10)) return null;
         var wall = elapsed.Ticks * (double)Environment.ProcessorCount; // all cores, in the same 100 ns units as CPU time
+        return [.. snapshot.Where(e => before.ContainsKey((e.Pid, e.CreateTime)))
+            .Select(e => new Load(e, 100d * (e.CpuTime - before[(e.Pid, e.CreateTime)]) / wall))];
+    }
 
+    /// <summary>
+    /// Lowers apps measured working hard since the last look: any app of this user that took <paramref name="minShare"/>%
+    /// or more of the whole CPU, whatever it is, except the game, Windows' own programs and everything in NeverBusy.
+    /// </summary>
+    /// <param name="lower">How to lower one process; a dry run passes one that only records (--busy-test).</param>
+    /// <param name="loads">This look's measurement, shared with <see cref="Tame"/>; measured here when not given.</param>
+    public static List<Throttled> ApplyBusy(IEnumerable<string> gameProcesses, IReadOnlyCollection<Throttled> already, double minShare = 2,
+        Func<ProcessInfo.Entry, Throttled?>? lower = null, IReadOnlyList<Load>? loads = null)
+    {
+        lower ??= Lower;
+        loads ??= Measure();
+        if (loads is null) return [];
         var game = new HashSet<string>(gameProcesses);
         var done = new HashSet<(int, long)>(already.Select(t => (t.Pid, t.CreateTime)));
-        var mySession = System.Diagnostics.Process.GetCurrentProcess().SessionId;
-        var windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
         var result = new List<Throttled>();
-        foreach (var e in snapshot)
+        foreach (var (e, share) in loads)
         {
-            if (e.SessionId != mySession || e.Pid == Environment.ProcessId || done.Contains((e.Pid, e.CreateTime))) continue;
-            if (!MayQuietWhenBusy(e.Name, game) || !before.TryGetValue((e.Pid, e.CreateTime), out var cpuBefore)) continue;
-            if (100d * (e.CpuTime - cpuBefore) / wall < minShare) continue;
-            // Windows' own programs (Explorer, the shell, input, Defender's tray) are never touched.
-            if (ProcessInfo.ImagePath(e.Pid) is not { } path || path.StartsWith(windows, StringComparison.OrdinalIgnoreCase)) continue;
+            if (share < minShare || done.Contains((e.Pid, e.CreateTime)) || !Eligible(e, game)) continue;
             if (lower(e) is { } lowered) result.Add(lowered with { Busy = true });
         }
         return result;
     }
+
+    // The user's own apps, never BoostOS, the game, NeverBusy or anything from the Windows folder.
+    private static bool Eligible(ProcessInfo.Entry e, IReadOnlySet<string> game)
+    {
+        if (e.SessionId != MySession || e.Pid == Environment.ProcessId || !MayQuietWhenBusy(e.Name, game)) return false;
+        return ProcessInfo.ImagePath(e.Pid) is { } path && !path.StartsWith(WindowsDir, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static readonly int MySession = System.Diagnostics.Process.GetCurrentProcess().SessionId;
+    private static readonly string WindowsDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+
+    /// <summary>A share of the whole CPU that efficiency mode doesn't stop: about a full core of this PC or more.</summary>
+    internal static double TameShare => Math.Max(5, 100d / Environment.ProcessorCount);
+
+    /// <summary>How many looks in a row (about a minute apart) an app must stay that heavy before it is held to one core.</summary>
+    internal const int TameAfterLooks = 2;
+
+    private static readonly Dictionary<(int, long), int> heavyStreak = [];
+
+    /// <summary>
+    /// Efficiency mode only lowers priority; with free cores a heavy app (an emulator, a build) still takes as much
+    /// CPU as before, heats the CPU and, on a laptop, pulls power away from the GPU. An app that stays at
+    /// <see cref="TameShare"/>% or more for <see cref="TameAfterLooks"/> looks in a row is held to the last core
+    /// (both of its threads): it keeps running, slower. The same apps are exempt as for busy quieting.
+    /// Updates <paramref name="all"/> in place and returns the processes held this look.
+    /// </summary>
+    public static List<Throttled> Tame(IEnumerable<string> gameProcesses, List<Throttled> all, IReadOnlyList<Load> loads,
+        Func<ProcessInfo.Entry, long?>? pin = null, Func<ProcessInfo.Entry, bool>? eligible = null)
+    {
+        pin ??= PinToLastCore;
+        var game = new HashSet<string>(gameProcesses);
+        var result = new List<Throttled>();
+        var seen = new HashSet<(int, long)>();
+        foreach (var (e, share) in loads)
+        {
+            var key = (e.Pid, e.CreateTime);
+            var index = all.FindIndex(t => (t.Pid, t.CreateTime) == key);
+            if (index >= 0 && all[index].OldAffinity is not null)
+            {
+                if (all[index].TamedTo is null) all[index] = all[index] with { TamedTo = Math.Round(share, 1) }; // what holding it changed
+                continue;
+            }
+            if (share < TameShare || !(eligible?.Invoke(e) ?? Eligible(e, game))) continue;
+            seen.Add(key);
+            heavyStreak[key] = heavyStreak.GetValueOrDefault(key) + 1;
+            if (heavyStreak[key] < TameAfterLooks) continue;
+
+            var entry = index >= 0 ? all[index] : Lower(e) is { } lowered ? lowered with { Busy = true } : null;
+            if (entry is null || pin(e) is not { } oldMask) continue;
+            entry = entry with { OldAffinity = oldMask, TamedFrom = Math.Round(share, 1) };
+            if (index >= 0) all[index] = entry; else all.Add(entry);
+            result.Add(entry);
+        }
+        foreach (var key in heavyStreak.Keys.Where(k => !seen.Contains(k)).ToList()) heavyStreak.Remove(key); // the streak must be unbroken
+        return result;
+    }
+
+    /// <summary>The last core's logical processors (two on a CPU with Hyper-Threading), away from the game's main threads.</summary>
+    internal static long LastCoreMask(int processors)
+    {
+        processors = Math.Clamp(processors, 1, 64);
+        var mask = 1L << (processors - 1);
+        if (processors >= 4) mask |= 1L << (processors - 2);
+        return mask;
+    }
+
+    /// <summary>Holds a process to the last core and returns the affinity it had, or null when it can't be done.</summary>
+    private static long? PinToLastCore(ProcessInfo.Entry e)
+    {
+        var h = OpenProcess(SetInformation | QueryLimited, false, e.Pid);
+        if (h == IntPtr.Zero) return null;
+        try
+        {
+            if (!GetProcessAffinityMask(h, out var current, out var system)) return null;
+            var target = LastCoreMask(Environment.ProcessorCount) & (long)system;
+            if (target == 0 || ((long)current & ~target) == 0) return null; // already that narrow
+            return SetProcessAffinityMask(h, (IntPtr)target) ? (long)current : null;
+        }
+        finally { CloseHandle(h); }
+    }
+
+    /// <summary>Forget the streaks (a new game starts counting from zero).</summary>
+    public static void ResetStreaks() => heavyStreak.Clear();
 
     /// <summary>Efficiency mode for one process: EcoQoS and idle priority, remembering the priority it had.</summary>
     private static Throttled? Lower(ProcessInfo.Entry e)
@@ -171,6 +270,7 @@ internal static class BackgroundThrottle
                 var state = new PowerThrottlingState { Version = 1, ControlMask = 0, StateMask = 0 };
                 SetProcessInformation(h, ProcessPowerThrottling, ref state, Marshal.SizeOf<PowerThrottlingState>());
                 SetPriorityClass(h, (uint)t.OldPriority);
+                if (t.OldAffinity is { } mask) SetProcessAffinityMask(h, (IntPtr)mask);
             }
             finally { CloseHandle(h); }
         }

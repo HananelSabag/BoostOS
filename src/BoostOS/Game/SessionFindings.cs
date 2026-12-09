@@ -41,8 +41,17 @@ internal static class SessionFindings
     /// <summary>Ran at under half its top clock for a good part of the session. By itself that is the cooler way to do the same work.</summary>
     public static bool LowClock(MatchReport m) => m.GpuLowClockPct >= 30;
 
-    /// <summary>A low clock that cost something: the card was also maxed out a tenth of the session or more.</summary>
-    public static bool Held(MatchReport m) => LowClock(m) && m.GpuBusyPct >= 10;
+    /// <summary>
+    /// A low clock that cost something and that heat doesn't explain: the card was also maxed out a tenth of the session
+    /// or more, and was not slowed by heat for most of those moments.
+    /// </summary>
+    public static bool Held(MatchReport m) => LowClock(m) && m.GpuBusyPct >= 10 && !HeatExplains(m);
+
+    /// <summary>A low clock while maxed out that came from heat: the heat line already says it, so it isn't a second problem.</summary>
+    public static bool HeldByHeat(MatchReport m) => LowClock(m) && m.GpuBusyPct >= 10 && HeatExplains(m);
+
+    // Slowed by heat in at least half of the moments it was maxed out.
+    private static bool HeatExplains(MatchReport m) => m.GpuBusyPct is > 0 and var busy && HeatCost(m) >= busy * 0.5;
 
     // With Game Mode on, every app on its known list runs at the lowest priority (the report's action text is shortened,
     // so the list itself is asked); anything else counts when the report names it as quieted.
@@ -51,8 +60,18 @@ internal static class SessionFindings
         || m.GameModeActions?.Any(a => a.Contains(AppName(app.Name), StringComparison.OrdinalIgnoreCase)
                                        || a.Contains(app.Name, StringComparison.OrdinalIgnoreCase)) == true;
 
-    /// <summary>A busy background app nothing dealt with (Game Mode quieting it counts as dealt with).</summary>
-    private static BackgroundApp? LeftBusy(MatchReport m) => BusyApp(m) is { } app && !QuietedByGameMode(m, app) ? app : null;
+    /// <summary>Held to one core by Game Mode during this session.</summary>
+    private static TamedApp? Tamed(MatchReport m, BackgroundApp app) => m.Tamed?.FirstOrDefault(t => t.Name == app.Name);
+
+    /// <summary>
+    /// Dealt with: held to one core, or quieted while it stayed light. Efficiency mode only lowers priority, so an app that
+    /// still took a core or more was quieted on paper but kept heating the CPU: that is not dealt with.
+    /// </summary>
+    private static bool Handled(MatchReport m, BackgroundApp app) =>
+        Tamed(m, app) is not null || QuietedByGameMode(m, app) && app.CpuPct < BackgroundThrottle.TameShare;
+
+    /// <summary>A busy background app nothing dealt with.</summary>
+    private static BackgroundApp? LeftBusy(MatchReport m) => BusyApp(m) is { } app && !Handled(m, app) ? app : null;
 
     private static double? SpikesPerHour(MatchReport m) =>
         m.Router is { MedianMs: not null } r && m.Minutes >= 1 ? r.Spikes / m.Minutes * 60 : null;
@@ -105,7 +124,7 @@ internal static class SessionFindings
         if (Held(m))
             o.Add(new("warn", L($"הכרטיס נשאר על כ-{m.GpuClock:0} MHz בזמן שעבד {m.GpuUtil:0}% בממוצע: משהו החזיק את המהירות שלו, לא חום.",
                 $"The GPU stayed at about {m.GpuClock:0} MHz while {m.GpuUtil:0}% busy on average: something held its speed down, not heat."), HeldTip([m])));
-        else if (LowClock(m))
+        else if (LowClock(m) && !HeldByHeat(m))
             o.Add(new("ok", L($"הכרטיס הריץ את המשחק במהירות נמוכה ({m.GpuClock:0} MHz, {m.GpuPower:0}W) ונשאר לו מקום: במלוא הכוח רק {m.GpuBusyPct:0}% מהזמן. אותה עבודה, פחות חום.",
                 $"The GPU ran the game at a low clock ({m.GpuClock:0} MHz, {m.GpuPower:0} W) with room to spare: maxed out only {m.GpuBusyPct:0}% of the time. Same work, less heat.")));
 
@@ -161,9 +180,19 @@ internal static class SessionFindings
             o.Add(new("warn", L($"הזיכרון התמלא עד {m.RamMaxPct:0}%.", $"Memory filled up to {m.RamMaxPct:0}%."), L("סגור דפדפן ותוכנות כבדות לפני משחק.", "Close the browser and heavy apps before playing.")));
 
         if (busyApp is not null)
-            o.Add(QuietedByGameMode(m, busyApp)
+            o.Add(Tamed(m, busyApp) is { } tamed
+                ? new("ok", tamed.AfterPct is { } after
+                    ? L($"{AppName(busyApp.Name)} לקח {tamed.BeforePct:0}% מהמעבד ברקע, ומצב משחק הגביל אותו לליבה אחת: ירד ל-{after:0}%.",
+                        $"{AppName(busyApp.Name)} took {tamed.BeforePct:0}% of the CPU in the background, and Game Mode held it to one core: down to {after:0}%.")
+                    : L($"{AppName(busyApp.Name)} לקח {tamed.BeforePct:0}% מהמעבד ברקע, ומצב משחק הגביל אותו לליבה אחת.",
+                        $"{AppName(busyApp.Name)} took {tamed.BeforePct:0}% of the CPU in the background, and Game Mode held it to one core."))
+                : Handled(m, busyApp)
                 ? new("ok", L($"{AppName(busyApp.Name)} התחיל לעבוד קשה ברקע, ומצב משחק הוריד אותו לעדיפות הכי נמוכה.",
                     $"{AppName(busyApp.Name)} started working hard in the background, and Game Mode dropped it to the lowest priority."))
+                : QuietedByGameMode(m, busyApp)
+                ? new("warn", L($"{AppName(busyApp.Name)} לקח {busyApp.CpuPct:0}% מהמעבד בזמן המשחק. מצב משחק הוריד אותו לעדיפות נמוכה, אבל זה לא האט אותו כשיש ליבות פנויות.",
+                        $"{AppName(busyApp.Name)} took {busyApp.CpuPct:0}% of the CPU while you played. Game Mode lowered its priority, but that doesn't slow it while cores are free."),
+                    L("מעכשיו מצב משחק מגביל תוכנה כזו לליבה אחת לבד, אחרי שתי דקות.", "From now on Game Mode holds an app like this to one core by itself, after two minutes."))
                 : new("warn", L($"{AppName(busyApp.Name)} השתמש ב-{busyApp.CpuPct:0.#}% מהמעבד בזמן המשחק.", $"{AppName(busyApp.Name)} used {busyApp.CpuPct:0.#}% of the CPU while you played."),
                     L("מצב משחק לא הוריד אותו: הוא לא נוגע בסאונד, שיחות, הקלטה ושלטים, ולא בתוכנות שרצות כמנהל. אם אין בו צורך בזמן משחק, סגור אותו לפני.",
                       "Game Mode didn't lower it: it leaves sound, voice, recording and controllers alone, and apps running as administrator. If you don't need it in a match, close it first.")));
@@ -246,10 +275,14 @@ internal static class SessionFindings
         var held = list.Where(Held).ToList();
         var speedTitle = L("מהירות הכרטיס", "GPU speed");
         // A low clock is only a problem when the card was also maxed out; otherwise it is the cooler way to do the same work.
-        var low = list.Where(m => LowClock(m) && !Held(m)).ToList();
+        var low = list.Where(m => LowClock(m) && !Held(m) && !HeldByHeat(m)).ToList();
+        var byHeat = list.Where(HeldByHeat).ToList();
         var clocks = list.Where(m => !LowClock(m)).Select(m => m.GpuClock).OfType<double>().ToList();
         checks.Add(held.Count > 0
             ? new(speedTitle, L($"נתקע על ~{held.Average(m => m.GpuClock ?? 0):0} MHz ב-{held.Count} מתוך {list.Count}", $"stuck at ~{held.Average(m => m.GpuClock ?? 0):0} MHz in {held.Count} of {list.Count}"), Warn, HeldTip(held))
+            : byHeat.Count > 0
+                ? new(speedTitle, L($"ירד ל-~{byHeat.Average(m => m.GpuClock ?? 0):0} MHz מחום ב-{byHeat.Count} מתוך {list.Count}", $"down to ~{byHeat.Average(m => m.GpuClock ?? 0):0} MHz from heat in {byHeat.Count} of {list.Count}"), Ok,
+                    L("זה החום מהשורה למעלה, לא בעיה נפרדת.", "That's the heat from the line above, not a separate problem."))
             : low.Count > 0
                 ? new(speedTitle, L($"~{low.Average(m => m.GpuClock ?? 0):0} MHz ב-{low.Count} מתוך {list.Count} · נשאר מקום פנוי", $"~{low.Average(m => m.GpuClock ?? 0):0} MHz in {low.Count} of {list.Count} · room to spare"), Ok,
                     L($"במשחקים האלה הכרטיס עשה את אותה עבודה במהירות נמוכה: בערך {low.Average(m => m.GpuPower ?? 0):0}W ושיא {low.Max(m => m.GpuTempMax ?? 0):0}°C, ובמלוא הכוח רק {low.Average(m => m.GpuBusyPct ?? 0):0}% מהזמן.",
@@ -277,7 +310,7 @@ internal static class SessionFindings
             var minutes = withRouter.Sum(m => m.Minutes);
             var perHour = withRouter.Sum(m => m.Router!.Spikes) / Math.Max(1, minutes) * 60;
             var loss = withRouter.Average(m => m.Router!.LossPct);
-            var bad = perHour > 12 || loss >= 2;
+            var bad = perHour > 12 || loss >= 1;
             var facts = withRouter.FirstOrDefault(m => m.Net is not null)?.Net ?? now;
             checks.Add(new(L("Wi-Fi בזמן משחק", "Wi-Fi while playing"),
                 L($"{perHour:0} קפיצות בשעה · הכי גבוה {withRouter.Max(m => m.Router!.MaxMs ?? 0):0} ms · אובדן {loss:0.#}%", $"{perHour:0} spikes an hour · highest {withRouter.Max(m => m.Router!.MaxMs ?? 0):0} ms · {loss:0.#}% loss"),
@@ -286,11 +319,19 @@ internal static class SessionFindings
 
         // Only an app nothing dealt with counts; one that Game Mode quieted was handled.
         var busy = list.Select(LeftBusy).OfType<BackgroundApp>().GroupBy(a => a.Name).OrderByDescending(g => g.Count()).FirstOrDefault();
-        var quieted = list.Where(m => BusyApp(m) is { } app && QuietedByGameMode(m, app)).Select(m => AppName(BusyApp(m)!.Name)).Distinct().ToList();
+        var quieted = list.Where(m => BusyApp(m) is { } app && Handled(m, app)).Select(m => AppName(BusyApp(m)!.Name)).Distinct().ToList();
         if (list.Any(m => m.Background is not null))
             checks.Add(busy is not null
-                ? new(L("רקע בזמן משחק", "Background while playing"), L($"{AppName(busy.Key)} עבד ב-{busy.Count()} משחקים", $"{AppName(busy.Key)} was busy in {busy.Count()} sessions"), Warn,
-                    L("מצב משחק לא הוריד אותו (הוא לא נוגע בסאונד, שיחות, הקלטה ושלטים). אם אין בו צורך בזמן משחק, סגור אותו לפני.", "Game Mode didn't lower it (it leaves sound, voice, recording and controllers alone). If you don't need it in a match, close it first."))
+                ? new(L("רקע בזמן משחק", "Background while playing"),
+                    NowTamed(busy.Key, busy.Max(a => a.CpuPct))
+                        ? L($"{AppName(busy.Key)}: עד {busy.Max(a => a.CpuPct):0}% מהמעבד ב-{busy.Count()} משחקים · מעכשיו מוגבל לליבה אחת לבד", $"{AppName(busy.Key)}: up to {busy.Max(a => a.CpuPct):0}% of the CPU in {busy.Count()} sessions · now held to one core by itself")
+                        : L($"{AppName(busy.Key)} עבד ב-{busy.Count()} משחקים · עד {busy.Max(a => a.CpuPct):0}% מהמעבד", $"{AppName(busy.Key)} was busy in {busy.Count()} sessions · up to {busy.Max(a => a.CpuPct):0}% of the CPU"),
+                    // Game Mode now holds an app like this to one core by itself: said, but no longer the player's problem.
+                    NowTamed(busy.Key, busy.Max(a => a.CpuPct)) ? Info : Warn,
+                    NowTamed(busy.Key, busy.Max(a => a.CpuPct))
+                        ? L("Efficiency mode לא האט אותו. מעכשיו מצב משחק מגביל תוכנה כזו לליבה אחת לבד, אז אין כאן מה לעשות.",
+                            "Efficiency mode didn't slow it. From now on Game Mode holds an app like this to one core by itself, so there's nothing to do here.")
+                        : L("מצב משחק לא הוריד אותו (הוא לא נוגע בסאונד, שיחות, הקלטה ושלטים). אם אין בו צורך בזמן משחק, סגור אותו לפני.", "Game Mode didn't lower it (it leaves sound, voice, recording and controllers alone). If you don't need it in a match, close it first."))
                 : quieted.Count > 0
                     ? new(L("רקע בזמן משחק", "Background while playing"), L($"שקט · מצב משחק השתיק את {string.Join(", ", quieted)}", $"Quiet · Game Mode quieted {string.Join(", ", quieted)}"), Ok)
                     : new(L("רקע בזמן משחק", "Background while playing"), L("שקט", "Quiet"), Ok));
@@ -303,11 +344,17 @@ internal static class SessionFindings
         return new Section("play", title, "chart", checks);
     }
 
+    private static bool NowTamed(string name, double pct) =>
+        pct >= BackgroundThrottle.TameShare && BackgroundThrottle.MayQuietWhenBusy(name, new HashSet<string>());
+
     // ---- Advice, from each session's own facts ----
 
     private static string HeatTip(MatchReport m)
     {
         var parts = new List<string>();
+        if (BusyApp(m) is { } hog && hog.CpuPct >= BackgroundThrottle.TameShare && Tamed(m, hog) is null)
+            parts.Add(L($"{AppName(hog.Name)} לקח {hog.CpuPct:0}% מהמעבד ברקע: זה חימם את המעבד, ובלפטופ זה גם לוקח הספק מהכרטיס (קיבל בממוצע {m.GpuPowerLimitAvg:0}W). מעכשיו מצב משחק מגביל תוכנה כזו לליבה אחת.",
+                $"{AppName(hog.Name)} took {hog.CpuPct:0}% of the CPU in the background: that heated the CPU, and on a laptop it also takes power from the GPU (it averaged {m.GpuPowerLimitAvg:0} W). From now on Game Mode holds an app like this to one core."));
         if (PowerCheck.GpuBelowFullPower(m.GpuPowerLimitAvg, m.GpuPowerDefault, m.GpuPowerMax) == true)
             parts.Add(L($"הכרטיס קיבל רק {m.GpuPowerLimitAvg:0}W מתוך {m.GpuPowerMax:0}W, כלומר הלפטופ לא היה במצב Performance ב-Control Center.",
                 $"The GPU only got {m.GpuPowerLimitAvg:0} of {m.GpuPowerMax:0} W, so the laptop wasn't in Performance mode in Control Center."));
@@ -369,6 +416,7 @@ internal static class SessionFindings
         ["epicwebhelper"] = "Epic Games Launcher", ["explorer"] = "Explorer", ["claude"] = "Claude", ["chatgpt"] = "ChatGPT",
         ["whatsapp.root"] = "WhatsApp", ["whatsapp"] = "WhatsApp", ["phoneexperiencehost"] = "Phone Link", ["ms-teams"] = "Teams",
         ["obs64"] = "OBS", ["nvcontainer"] = "NVIDIA Container", ["devicehub"] = "DeviceHub",
+        ["qemu-system-x86_64-headless"] = "Android emulator", ["qemu-system-x86_64"] = "QEMU", ["llama-server"] = "llama-server",
     };
 
     public static string AppName(string process) => Names.GetValueOrDefault(process, process);

@@ -36,7 +36,7 @@ const STRINGS = {
 
     'diag.title': 'אבחון', 'tab.overview': 'סקירה', 'tab.fixes': 'תיקונים', 'tab.net': 'רשת', 'tab.devices': 'התקנים', 'tab.sessions': 'נתוני משחק',
     'scan.rescan': 'סרוק שוב', 'scan.meta': '{machine} · נסרק ב-{time}', 'scan.loading': 'סורק את המחשב. זה לוקח כמה שניות.',
-    'scan.fix': 'תקן', 'scan.fixAll': 'תקן הכל ({n})', 'scan.toImprove': '{n} לשיפור', 'scan.good': '{n} תקינים',
+    'scan.fix': 'תקן', 'scan.fixAll': 'תקן הכל ({n})', 'scan.toImprove': '{n} לשיפור', 'scan.points': 'הציון: 100, פחות 5 לכל שורה לשיפור ו-12 לכל בעיה.', 'scan.good': '{n} תקינים',
 
     'fixes.intro': 'כל מה ש-BoostOS יודע לשנות במחשב. לפני כל שינוי הוא שומר את הערך הקודם, אז אפשר תמיד להחזיר.',
     'fixes.fixAll': 'תקן את כל מה שצריך ({n})', 'fixes.undoAll': 'החזר את כל השינויים ({n})',
@@ -182,7 +182,7 @@ const STRINGS = {
 
     'diag.title': 'Diagnostics', 'tab.overview': 'Overview', 'tab.fixes': 'Fixes', 'tab.net': 'Network', 'tab.devices': 'Devices', 'tab.sessions': 'Game data',
     'scan.rescan': 'Scan again', 'scan.meta': '{machine} · scanned at {time}', 'scan.loading': 'Scanning the PC. This takes a few seconds.',
-    'scan.fix': 'Fix', 'scan.fixAll': 'Fix all ({n})', 'scan.toImprove': '{n} to improve', 'scan.good': '{n} good',
+    'scan.fix': 'Fix', 'scan.fixAll': 'Fix all ({n})', 'scan.toImprove': '{n} to improve', 'scan.points': 'The score: 100, minus 5 for each line to improve and 12 for each problem.', 'scan.good': '{n} good',
 
     'fixes.intro': 'Everything BoostOS can change on this PC. It saves the old value before each change, so anything can be put back.',
     'fixes.fixAll': 'Fix everything needed ({n})', 'fixes.undoAll': 'Undo all changes ({n})',

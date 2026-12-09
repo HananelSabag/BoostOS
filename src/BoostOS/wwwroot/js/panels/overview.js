@@ -20,6 +20,7 @@ const panel = {
         <aside class="ov-side">
           <div id="ov-gauge">${gauge(176, t('gauge.label'))}</div>
           <ul class="tally" id="ov-tally"></ul>
+          <p class="ov-points">${t('scan.points')}</p>
           <button class="btn primary" data-nav id="ov-fix-all" data-sfx="none" hidden></button>
           <button class="btn" data-nav id="ov-rescan">${icon('pulse')}${t('scan.rescan')}</button>
         </aside>
@@ -67,7 +68,10 @@ const panel = {
     const active = document.activeElement;
     const focusCheck = active?.closest?.('[data-check]')?.dataset.check;
     const focusSec = active?.closest?.('.sec')?.querySelector('[data-sec]')?.dataset.sec;
-    list.innerHTML = report.sections.map((s, si) => {
+    // Areas with something to improve come first (worst first), so the screen opens on what matters.
+    const rank = s => s.checks.some(c => c.status === 'bad') ? 0 : s.checks.some(c => c.status === 'warn') ? 1 : 2;
+    const sections = report.sections.map((s, si) => ({ s, si })).sort((a, b) => rank(a.s) - rank(b.s) || a.si - b.si);
+    list.innerHTML = sections.map(({ s, si }) => {
       const issues = s.checks.filter(c => c.status === 'bad' || c.status === 'warn');
       const worst = issues.some(c => c.status === 'bad') ? 'bad' : issues.length ? 'warn' : 'ok';
       const open = issues.length ? !closed.has(s.id) : opened.has(s.id);
@@ -109,7 +113,7 @@ function row(c, key) {
     <div class="check s-${c.status}" data-nav data-check="${key}" tabindex="0">
       <span class="dot"></span>
       <span class="c-title">${esc(c.title)}</span>
-      <span class="c-value">${valueHtml(c.value)}</span>
+      <span class="c-value">${valueHtml(c.value)}${issue ? ` <span class="c-pts">−${c.status === 'bad' ? 12 : 5}</span>` : ''}</span>
       ${fix}
       ${c.advice && issue ? `<p class="c-advice">${esc(c.advice)}</p>` : ''}
     </div>`;

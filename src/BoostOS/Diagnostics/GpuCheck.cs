@@ -176,7 +176,7 @@ internal static class GpuCheck
         return double.TryParse(line, NumberStyles.Float, CultureInfo.InvariantCulture, out var mhz) && mhz > 0 ? mhz : null;
     }
 
-    private static string? FindNvidiaSmi()
+    internal static string? FindNvidiaSmi()
     {
         string[] candidates =
         [

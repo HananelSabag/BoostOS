@@ -84,9 +84,33 @@ internal static class Program
             var minShare = args.Length > 2 && double.TryParse(args[2], System.Globalization.CultureInfo.InvariantCulture, out var m) ? m : 2;
             Game.BackgroundThrottle.Mark();
             Thread.Sleep(seconds * 1000);
+            var loads = Game.BackgroundThrottle.Measure() ?? [];
             var picked = Game.BackgroundThrottle.ApplyBusy(["rocketleague"], [], minShare,
-                e => new Game.BackgroundThrottle.Throttled(e.Pid, e.CreateTime, e.Name, 0));
+                e => new Game.BackgroundThrottle.Throttled(e.Pid, e.CreateTime, e.Name, 0), loads);
             Console.WriteLine($"would quiet {picked.Count}: {string.Join(", ", picked.Select(t => t.Name))}");
+            var heavy = picked.Select(t => loads.First(l => l.Entry.Pid == t.Pid)).Where(l => l.Share >= Game.BackgroundThrottle.TameShare).ToList();
+            Console.WriteLine($"would hold to one core if it stays {Game.BackgroundThrottle.TameShare:0}%+ for {Game.BackgroundThrottle.TameAfterLooks} minutes: {string.Join(", ", heavy.Select(l => $"{l.Entry.Name} {l.Share:0.#}%"))}");
+            Console.WriteLine($"local AI on the card: {string.Join(", ", Game.LocalAi.OnCard().Select(a => a.Label))}");
+            return 0;
+        }
+
+        // Measures for real like Game Mode does (looks 15 s apart), holds heavy apps to one core, then gives everything back.
+        if (args is ["--tame-test", ..])
+        {
+            var all = new List<Game.BackgroundThrottle.Throttled>();
+            Game.BackgroundThrottle.Mark();
+            for (var look = 1; look <= 3; look++)
+            {
+                Thread.Sleep(15_000);
+                var loads = Game.BackgroundThrottle.Measure() ?? [];
+                var held = Game.BackgroundThrottle.Tame(["rocketleague"], all, loads);
+                Console.WriteLine($"look {look}: held {string.Join(", ", held.Select(t => $"{t.Name} {t.TamedFrom}% (mask was {t.OldAffinity:X})"))}");
+            }
+            foreach (var t in all) Console.WriteLine($"{t.Name}: {t.TamedFrom}% -> {t.TamedTo}%");
+            Game.BackgroundThrottle.Restore(all);
+            foreach (var t in all)
+                try { using var p = System.Diagnostics.Process.GetProcessById(t.Pid); Console.WriteLine($"{t.Name} restored: affinity {(long)p.ProcessorAffinity:X} (was {t.OldAffinity:X}), priority {(int)p.PriorityClass} (was {t.OldPriority})"); }
+                catch (Exception ex) { Console.WriteLine($"{t.Name}: {ex.Message}"); }
             return 0;
         }
 

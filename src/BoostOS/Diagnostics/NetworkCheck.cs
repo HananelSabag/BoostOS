@@ -57,8 +57,8 @@ internal static class NetworkCheck
         var facts = NetFacts.Recent();
         var w = facts.Wifi;
         var played = Game.SessionFindings.WifiEvidence(Game.MatchStore.Load());
-        // A few spikes an hour are worth a test (info); a dozen or real loss is a problem (warn).
-        var level = played is { } e ? e.PerHour >= 12 || e.Loss >= 1 ? Warn : e.PerHour >= 6 ? Info : Ok : Ok;
+        // Spikes in recorded games are counted once, in "From your games" (where they warn); here they only explain the link.
+        var level = played is { } e ? e.PerHour >= 6 || e.Loss >= 1 ? Info : Ok : Ok;
         var trouble = level != Ok;
         var drops = played is { Loss: >= 0.5 };
         var evidence = played is { } p

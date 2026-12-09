@@ -49,13 +49,20 @@ internal static class GameMode
         public List<StepResult> Steps { get; set; } = [];
         /// <summary>Background processes put into efficiency mode, with the priority each one had.</summary>
         public List<BackgroundThrottle.Throttled> Throttled { get; set; } = [];
+        /// <summary>Local AI servers on the graphics card when the game started, checked again a minute in.</summary>
+        public AiAtStart? Ai { get; set; }
+    }
+
+    public sealed record AiAtStart(List<int> Pids, List<string> Labels, double? VramMb, double? RamGb, DateTime At)
+    {
+        public bool Checked { get; init; }
     }
 
     private static readonly Dictionary<string, string> AppNames = new()
     {
         ["chrome"] = "Chrome", ["msedge"] = "Edge", ["firefox"] = "Firefox", ["brave"] = "Brave", ["opera"] = "Opera", ["opera_gx"] = "Opera GX",
         ["chatgpt"] = "ChatGPT", ["claude"] = "Claude", ["codex"] = "Codex", ["node"] = "Node.js", ["java"] = "Java", ["javaw"] = "Java",
-        ["qemu-system-x86_64"] = "Claude VM", ["qemu-system-x86_64-headless"] = "Claude VM", ["code"] = "VS Code", ["cursor"] = "Cursor",
+        ["qemu-system-x86_64"] = "QEMU", ["qemu-system-x86_64-headless"] = "Android emulator", ["code"] = "VS Code", ["cursor"] = "Cursor",
         ["studio64"] = "Android Studio", ["githubdesktop"] = "GitHub Desktop", ["whatsapp"] = "WhatsApp", ["whatsapp.root"] = "WhatsApp",
         ["telegram"] = "Telegram", ["slack"] = "Slack", ["ms-teams"] = "Teams", ["teams"] = "Teams", ["zoom"] = "Zoom",
         ["epicwebhelper"] = "Epic Games Launcher", ["winword"] = "Word", ["excel"] = "Excel", ["outlook"] = "Outlook", ["olk"] = "Outlook",
@@ -124,6 +131,13 @@ internal static class GameMode
         plan.Add(new(L("שקט לאורך כל המשחק", "Quiet for the whole game"),
             L("כל דקה: תוכנות שנפתחו בינתיים, וכל תוכנה שעובדת קשה ברקע (2% מהמעבד ומעלה), עוברות ל-Efficiency mode. לא נוגעים בסאונד, שיחות, הקלטה, שלטים ובווינדוס עצמו.",
               "Every minute: apps opened meanwhile, and any app working hard in the background (2% of the CPU or more), go into efficiency mode. Sound, voice chat, recording, controllers and Windows itself are never touched."), true));
+        plan.Add(new(L("תוכנה כבדה מוגבלת לליבה אחת", "A heavy app held to one core"),
+            L($"Efficiency mode לא עוצר תוכנה כשיש ליבות פנויות. תוכנה שלוקחת {BackgroundThrottle.TameShare:0}% מהמעבד ומעלה שתי דקות ברצף (אמולטור, קומפילציה) מוגבלת לליבה האחרונה: ממשיכה לרוץ, לאט יותר, ומשאירה למשחק ולכרטיס חום והספק. חוזרת בסוף.",
+              $"Efficiency mode doesn't stop an app while cores are free. One that takes {BackgroundThrottle.TameShare:0}% of the CPU or more for two minutes straight (an emulator, a build) is held to the last core: it keeps running, slower, and leaves heat and power to the game and the GPU. Back afterwards."), true));
+        if (Safe(LocalAi.OnCard) is { Count: > 0 } ai)
+            plan.Add(new(L("AI מקומי", "Local AI"),
+                L($"{string.Join(", ", ai.Select(a => a.Label))} על כרטיס המסך. Ollama מתבקש לפנות את הזיכרון (ייטען שוב כשתשאל); עוזר עם מצב משחק משלו יורד לבד, ו-BoostOS בודק אחרי דקה שזה קרה.",
+                  $"{string.Join(", ", ai.Select(a => a.Label))} on the graphics card. Ollama is asked to free its memory (it loads again when you ask); an assistant with its own game mode steps aside by itself, and BoostOS checks a minute in that it did."), true));
 
         if (LaptopHeldDown() is { } held)
             plan.Add(new(L("מצב הלפטופ", "Laptop mode"), held, true));
@@ -163,10 +177,12 @@ internal static class GameMode
             var snap = Load();
             if (snap is null) return;
             var game = gameProcesses.ToList();
+            var before = JsonSerializer.Serialize(snap.Throttled);
             var added = BackgroundThrottle.Apply(game, snap.Throttled);
             snap.Throttled.AddRange(added);
             // Then whatever was measured working hard in the background since the last look, known or not.
-            var busy = BackgroundThrottle.ApplyBusy(game, snap.Throttled);
+            var loads = BackgroundThrottle.Measure();
+            var busy = loads is null ? [] : BackgroundThrottle.ApplyBusy(game, snap.Throttled, loads: loads);
             snap.Throttled.AddRange(busy);
             if (busy.Count > 0)
             {
@@ -174,8 +190,49 @@ internal static class GameMode
                     L($"{AppList(busy.Select(t => t.Name))} עבדה קשה בזמן המשחק ועברה ל-Efficiency mode", $"{AppList(busy.Select(t => t.Name))} worked hard during the game and went into efficiency mode"), "done"));
                 Log.Write($"Game Mode quieted busy apps: {string.Join(", ", busy.Select(t => t.Name).Distinct())}");
             }
-            if (added.Count > 0 || busy.Count > 0) Save(snap);
+            // An app efficiency mode didn't slow down, still taking a core or more: held to one core.
+            var tamed = loads is null ? [] : BackgroundThrottle.Tame(game, snap.Throttled, loads);
+            foreach (var t in tamed)
+            {
+                snap.Steps.Add(new(L("תוכנה כבדה", "Heavy app"),
+                    L($"{AppList([t.Name])} לקחה {t.TamedFrom:0}% מהמעבד גם ב-Efficiency mode, והוגבלה לליבה אחת עד סוף המשחק",
+                      $"{AppList([t.Name])} took {t.TamedFrom:0}% of the CPU even in efficiency mode, and was held to one core until the game ends"), "done"));
+                Log.Write($"Game Mode held {t.Name} ({t.TamedFrom:0.#}% CPU) to one core");
+            }
+            CheckAi(snap);
+            if (JsonSerializer.Serialize(snap.Throttled) != before || added.Count > 0 || busy.Count > 0 || tamed.Count > 0 || snap.Ai is { Checked: true }) Save(snap);
         }
+    }
+
+    private static T? Safe<T>(Func<T> read) where T : class
+    {
+        try { return read(); } catch { return null; }
+    }
+
+    /// <summary>A minute into the game: did the local AI step off the card? Said once, with what it freed.</summary>
+    private static void CheckAi(Snapshot snap)
+    {
+        if (snap.Ai is not { Checked: false } ai || DateTime.Now - ai.At < TimeSpan.FromSeconds(45)) return;
+        var still = (Safe(LocalAi.OnCard) ?? []).Where(s => ai.Pids.Contains(s.Pid)).ToList();
+        var vram = ai.VramMb - LocalAi.VramUsedMb();
+        var ram = ai.RamGb - LocalAi.RamUsedGb();
+        snap.Ai = ai with { Checked = true };
+        if (still.Count > 0)
+        {
+            snap.Steps.Add(new(L("AI מקומי", "Local AI"),
+                L($"{string.Join(", ", still.Select(s => s.Label))} עדיין על כרטיס המסך באמצע המשחק ותופס ממנו זיכרון. BoostOS לא סוגר אותו; אם הוא לא נחוץ בזמן משחק, כדאי לפרוק אותו.",
+                  $"{string.Join(", ", still.Select(s => s.Label))} is still on the graphics card mid-game, holding its memory. BoostOS doesn't close it; if you don't need it while playing, unload it."), "notice"));
+            Log.Write($"Game Mode: local AI still on the card: {string.Join(", ", still.Select(s => s.Label))}");
+            return;
+        }
+        var freed = new List<string>();
+        if (vram >= 300) freed.Add(L($"{vram / 1024:0.#}GB מזיכרון הכרטיס", $"{vram / 1024:0.#} GB of graphics memory"));
+        if (ram >= 0.5) freed.Add(L($"{ram:0.#}GB RAM", $"{ram:0.#} GB of RAM"));
+        snap.Steps.Add(new(L("AI מקומי", "Local AI"),
+            freed.Count > 0
+                ? L($"{string.Join(", ", ai.Labels)} ירד מהכרטיס כשהמשחק התחיל ופינה {string.Join(" ו-", freed)}", $"{string.Join(", ", ai.Labels)} stepped off the card when the game started and freed {string.Join(" and ", freed)}")
+                : L($"{string.Join(", ", ai.Labels)} ירד מהכרטיס כשהמשחק התחיל", $"{string.Join(", ", ai.Labels)} stepped off the card when the game started"), "done"));
+        Log.Write($"Game Mode: local AI stepped aside ({string.Join(", ", ai.Labels)}), freed VRAM {vram:0} MB, RAM {ram:0.0} GB");
     }
 
     private static GameModeStatus ApplyCore(bool? periodicWifiSpikes, string? store, IEnumerable<string> gameProcesses)
@@ -241,7 +298,20 @@ internal static class GameMode
         if (forRocketLeague && DriverProfileLost() is { } lost)
             snap.Steps.Add(new(L("פרופיל NVIDIA", "NVIDIA profile"), lost, "notice"));
 
-        try { BackgroundThrottle.Mark(); } catch { } // the starting line for measuring busy apps during the game
+        // Local AI: Ollama is asked to unload; whatever is on the card now is checked again a minute in.
+        try
+        {
+            var unloaded = LocalAi.UnloadOllama();
+            if (unloaded.Count > 0)
+                snap.Steps.Add(new(L("AI מקומי", "Local AI"),
+                    L($"Ollama פינה את {string.Join(", ", unloaded)} מהזיכרון. ייטען שוב לבד כשתשאל אותו משהו.", $"Ollama unloaded {string.Join(", ", unloaded)}. It loads again by itself when you ask it something."), "done"));
+            var onCard = LocalAi.OnCard();
+            if (onCard.Count > 0)
+                snap.Ai = new AiAtStart([.. onCard.Select(s => s.Pid)], [.. onCard.Select(s => s.Label)], LocalAi.VramUsedMb(), LocalAi.RamUsedGb(), DateTime.Now);
+        }
+        catch { /* best effort: never block the game */ }
+
+        try { BackgroundThrottle.ResetStreaks(); BackgroundThrottle.Mark(); } catch { } // the starting line for measuring busy apps during the game
         Save(snap);
         return Status(periodicWifiSpikes);
     }
@@ -283,6 +353,14 @@ internal static class GameMode
         catch { return null; }
     }
 
+    /// <summary>Apps held to one core this session, with their CPU share before and after, for the session's report.</summary>
+    public static List<TamedApp> TamedApps()
+    {
+        lock (StateGate)
+            return Load()?.Throttled.Where(t => t.OldAffinity is not null)
+                .Select(t => new TamedApp(t.Name, t.TamedFrom ?? 0, t.TamedTo)).ToList() ?? [];
+    }
+
     /// <summary>What Game Mode did this session, for the session's report. Read before Restore clears it.</summary>
     public static List<string> Actions()
     {
@@ -295,8 +373,13 @@ internal static class GameMode
             if (closed.Count > 0) list.Add(L($"סגר את {string.Join(", ", closed)}", $"closed {string.Join(", ", closed)}"));
             var known = snap.Throttled.Where(t => !t.Busy).Select(t => t.Name).ToList();
             if (known.Count > 0) list.Add(L($"הוריד לעדיפות נמוכה את {AppList(known)}", $"lowered {AppList(known)}"));
-            var busy = snap.Throttled.Where(t => t.Busy).Select(t => t.Name).ToList();
+            var busy = snap.Throttled.Where(t => t.Busy && t.OldAffinity is null).Select(t => t.Name).ToList();
             if (busy.Count > 0) list.Add(L($"השתיק כשעבדו קשה: {AppList(busy)}", $"quieted when they worked hard: {AppList(busy)}"));
+            foreach (var t in snap.Throttled.Where(t => t.OldAffinity is not null))
+                list.Add(t.TamedTo is { } after
+                    ? L($"הגביל לליבה אחת את {AppList([t.Name])}: {t.TamedFrom:0}% מהמעבד ← {after:0}%", $"held {AppList([t.Name])} to one core: {t.TamedFrom:0}% of the CPU → {after:0}%")
+                    : L($"הגביל לליבה אחת את {AppList([t.Name])} ({t.TamedFrom:0}% מהמעבד)", $"held {AppList([t.Name])} to one core ({t.TamedFrom:0}% of the CPU)"));
+            list.AddRange(snap.Steps.Where(s => s.Title == L("AI מקומי", "Local AI") && s.Result == "done").Select(s => s.Detail));
             list.AddRange(snap.Steps.Where(s => s.Result == "notice").Select(s => $"{s.Title}: {s.Detail}"));
             return list;
         }

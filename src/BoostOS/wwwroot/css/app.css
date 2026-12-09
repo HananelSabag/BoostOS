@@ -832,6 +832,8 @@ main { position: relative; height: 100%; z-index: 1; }
 .check:focus { background: var(--surface-2); box-shadow: inset 0 0 0 2px var(--orange); }
 .c-title { font-weight: 600; }
 .c-value { color: var(--ink-dim); }
+.c-pts { margin-inline-start: 6px; padding: 1px 7px; border-radius: 999px; font-size: 0.8rem; font-weight: 700; color: var(--ink-dim); border: 1px solid rgba(255, 255, 255, 0.18); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ov-points { margin: 0; color: var(--ink-dim); font-size: 0.85rem; line-height: 1.4; max-width: 24ch; }
 .check.s-warn .c-value, .check.s-bad .c-value { color: var(--ink); }
 .c-advice { grid-column: 2 / -1; margin: 2px 0 0; max-width: 80ch; color: var(--ink-dim); font-size: 0.95rem; display: none; }
 .check:focus .c-advice, .check:focus-within .c-advice, .fx-row:focus .c-advice, .fx-row:focus-within .c-advice, .dev-row:focus .c-advice { display: block; }
