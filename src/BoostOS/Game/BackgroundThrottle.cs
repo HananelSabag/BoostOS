@@ -158,7 +158,7 @@ internal static class BackgroundThrottle
     }
 
     // The user's own apps, never BoostOS, the game, NeverBusy or anything from the Windows folder.
-    private static bool Eligible(ProcessInfo.Entry e, IReadOnlySet<string> game)
+    internal static bool Eligible(ProcessInfo.Entry e, IReadOnlySet<string> game)
     {
         if (e.SessionId != MySession || e.Pid == Environment.ProcessId || !MayQuietWhenBusy(e.Name, game)) return false;
         return ProcessInfo.ImagePath(e.Pid) is { } path && !path.StartsWith(WindowsDir, StringComparison.OrdinalIgnoreCase);

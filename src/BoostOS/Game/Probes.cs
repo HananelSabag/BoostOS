@@ -186,13 +186,15 @@ internal static class MemoryProbe
 
 /// <summary>
 /// CPU time used by every other process during the session, from the kernel's process snapshot. It answers
-/// "what else was busy while I played?" without opening a single process (the game's own entries are skipped).
+/// "what else was busy while I played?". The game's own entries are skipped and never opened; each other busy name is
+/// looked at once (where it runs from) to note whether Game Mode could hold it at all.
 /// </summary>
 internal sealed class BackgroundCpu
 {
     private readonly HashSet<string> skip;
     private Dictionary<(int, long), (string Name, long Cpu)> last = [];
     private readonly Dictionary<string, long> used = [];
+    private readonly HashSet<string> seen = [], outOfReach = [];
     private readonly long startTicks = DateTime.UtcNow.Ticks;
     private bool first = true;
 
@@ -211,7 +213,10 @@ internal sealed class BackgroundCpu
             // Processes started during the session count from zero; the first snapshot is the baseline.
             var before = last.TryGetValue(key, out var b) ? b.Cpu : first ? e.CpuTime : 0;
             var delta = e.CpuTime - before;
-            if (delta > 0) used[e.Name] = used.GetValueOrDefault(e.Name) + delta;
+            if (delta <= 0) continue;
+            used[e.Name] = used.GetValueOrDefault(e.Name) + delta;
+            // Once per name, while it runs: could Game Mode hold it at all? (Windows' own, another session, NeverBusy: no.)
+            if (seen.Add(e.Name) && !BackgroundThrottle.Eligible(e, skip)) outOfReach.Add(e.Name);
         }
         last = now;
         first = false;
@@ -223,9 +228,10 @@ internal sealed class BackgroundCpu
         var wall = (DateTime.UtcNow.Ticks - startTicks) * (double)Environment.ProcessorCount;
         if (wall <= 0) return [];
         return used.OrderByDescending(kv => kv.Value).Take(count)
-            .Select(kv => new BackgroundApp(kv.Key, Math.Round(100d * kv.Value / wall, 2)))
+            .Select(kv => new BackgroundApp(kv.Key, Math.Round(100d * kv.Value / wall, 2), outOfReach.Contains(kv.Key)))
             .Where(a => a.CpuPct >= 0.05).ToList();
     }
 }
 
-public sealed record BackgroundApp(string Name, double CpuPct);
+/// <param name="OutOfReach">Game Mode can't hold it (Windows' own, another session, sound/voice/recording); null in older reports.</param>
+public sealed record BackgroundApp(string Name, double CpuPct, bool? OutOfReach = null);

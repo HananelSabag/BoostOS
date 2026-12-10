@@ -48,6 +48,24 @@ public class GameModeUpgradeTests
         Assert.DoesNotContain(SessionFindings.For(light), f => f.Status is "warn" or "bad");
     }
 
+    [Fact]
+    public void A_Windows_program_Game_Mode_can_never_hold_is_not_promised_a_hold()
+    {
+        // Found by the local-AI safety traps: a heavy Windows process (an update worker) must not read "now held to one core".
+        var worker = new BackgroundApp("tiworker", 30, OutOfReach: true);
+        var played = Session() with { Background = [worker] };
+        var check = SessionFindings.PlaySection([played, Session()], null).Checks.Single(c => c.Title is "Background while playing" or "רקע בזמן משחק");
+        Assert.Equal(CheckStatus.Warn, check.Status);
+        Assert.DoesNotContain("one core", check.Value + check.Advice);
+        Assert.DoesNotContain("לליבה אחת", check.Value + check.Advice);
+
+        // The same app recorded as within reach (or an older report without the flag) keeps the promise.
+        var app = Session() with { Background = [worker with { OutOfReach = false }] };
+        Assert.Equal(CheckStatus.Info, SessionFindings.PlaySection([app, Session()], null).Checks.Single(c => c.Title is "Background while playing" or "רקע בזמן משחק").Status);
+        var old = Session() with { Background = [worker with { OutOfReach = null }] };
+        Assert.Equal(CheckStatus.Info, SessionFindings.PlaySection([old, Session()], null).Checks.Single(c => c.Title is "Background while playing" or "רקע בזמן משחק").Status);
+    }
+
     private static ProcessInfo.Entry Proc(int pid, string name = "emulator") => new(pid, name, 1000 + pid, 0) { SessionId = 1 };
 
     [Fact]

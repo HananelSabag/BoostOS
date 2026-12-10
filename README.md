@@ -153,6 +153,7 @@ BoostOS.exe --nvidia-json nv.json        # raw NVIDIA profile fields, global pro
 - **A router can fake packet loss.** The home router used for testing answers a ~15 second burst of pings and then drops exactly one a second once the total passes ~7/s. The test runs at 2.5 pings/s per target, and the in-game probe at one a second.
 - **NVAPI struct versions matter.** Newer NVAPI headers add a 64-bit member to `NVDRS_SETTING` (12,328 bytes); the driver tested here expects the older 12,320-byte layout. BoostOS tries both.
 - **Measure before you look.** Idle CPU load is sampled before the scan starts, otherwise the scan measures itself.
+- **A local LLM is not a better Game Mode.** Given every recorded game, a 26B local model picked the right app to hold, but on safety traps it proposed holding Discord, OBS, Defender or svchost in 9 of 27 runs despite explicit rules, and it can't run at game start without taking the VRAM the game needs. The fixed rules stay. Details in [docs/local-ai-advisor.md](docs/local-ai-advisor.md).
 
 ## License
 

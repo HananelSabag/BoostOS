@@ -323,15 +323,18 @@ internal static class SessionFindings
         if (list.Any(m => m.Background is not null))
             checks.Add(busy is not null
                 ? new(L("רקע בזמן משחק", "Background while playing"),
-                    NowTamed(busy.Key, busy.Max(a => a.CpuPct))
+                    NowTamed(busy.MaxBy(a => a.CpuPct)!)
                         ? L($"{AppName(busy.Key)}: עד {busy.Max(a => a.CpuPct):0}% מהמעבד ב-{busy.Count()} משחקים · מעכשיו מוגבל לליבה אחת לבד", $"{AppName(busy.Key)}: up to {busy.Max(a => a.CpuPct):0}% of the CPU in {busy.Count()} sessions · now held to one core by itself")
                         : L($"{AppName(busy.Key)} עבד ב-{busy.Count()} משחקים · עד {busy.Max(a => a.CpuPct):0}% מהמעבד", $"{AppName(busy.Key)} was busy in {busy.Count()} sessions · up to {busy.Max(a => a.CpuPct):0}% of the CPU"),
                     // Game Mode now holds an app like this to one core by itself: said, but no longer the player's problem.
-                    NowTamed(busy.Key, busy.Max(a => a.CpuPct)) ? Info : Warn,
-                    NowTamed(busy.Key, busy.Max(a => a.CpuPct))
+                    NowTamed(busy.MaxBy(a => a.CpuPct)!) ? Info : Warn,
+                    NowTamed(busy.MaxBy(a => a.CpuPct)!)
                         ? L("Efficiency mode לא האט אותו. מעכשיו מצב משחק מגביל תוכנה כזו לליבה אחת לבד, אז אין כאן מה לעשות.",
                             "Efficiency mode didn't slow it. From now on Game Mode holds an app like this to one core by itself, so there's nothing to do here.")
-                        : L("מצב משחק לא הוריד אותו (הוא לא נוגע בסאונד, שיחות, הקלטה ושלטים). אם אין בו צורך בזמן משחק, סגור אותו לפני.", "Game Mode didn't lower it (it leaves sound, voice, recording and controllers alone). If you don't need it in a match, close it first."))
+                        : busy.Any(a => a.OutOfReach == true) && busy.All(a => a.OutOfReach != false)
+                            ? L("זה חלק מ-Windows (או רץ תחת משתמש אחר), ו-BoostOS לא נוגע בתוכנות של Windows. אם זה חוזר, בדוק אם רץ עדכון או סריקה בזמן המשחק.",
+                                "It's part of Windows (or runs as another user), and BoostOS doesn't touch Windows' own programs. If it keeps coming back, check whether an update or a scan ran during the match.")
+                            : L("מצב משחק לא הוריד אותו (הוא לא נוגע בסאונד, שיחות, הקלטה ושלטים). אם אין בו צורך בזמן משחק, סגור אותו לפני.", "Game Mode didn't lower it (it leaves sound, voice, recording and controllers alone). If you don't need it in a match, close it first."))
                 : quieted.Count > 0
                     ? new(L("רקע בזמן משחק", "Background while playing"), L($"שקט · מצב משחק השתיק את {string.Join(", ", quieted)}", $"Quiet · Game Mode quieted {string.Join(", ", quieted)}"), Ok)
                     : new(L("רקע בזמן משחק", "Background while playing"), L("שקט", "Quiet"), Ok));
@@ -344,8 +347,13 @@ internal static class SessionFindings
         return new Section("play", title, "chart", checks);
     }
 
-    private static bool NowTamed(string name, double pct) =>
-        pct >= BackgroundThrottle.TameShare && BackgroundThrottle.MayQuietWhenBusy(name, new HashSet<string>());
+    /// <summary>
+    /// Game Mode holds an app like this to one core from now on: heavy enough, not on the never lists, and not out of its
+    /// reach when it was recorded (Windows' own programs and other sessions are never held, so promising it would be false).
+    /// </summary>
+    private static bool NowTamed(BackgroundApp app) =>
+        app.CpuPct >= BackgroundThrottle.TameShare && app.OutOfReach != true
+        && BackgroundThrottle.MayQuietWhenBusy(app.Name, new HashSet<string>());
 
     // ---- Advice, from each session's own facts ----
 
@@ -353,8 +361,13 @@ internal static class SessionFindings
     {
         var parts = new List<string>();
         if (BusyApp(m) is { } hog && hog.CpuPct >= BackgroundThrottle.TameShare && Tamed(m, hog) is null)
-            parts.Add(L($"{AppName(hog.Name)} לקח {hog.CpuPct:0}% מהמעבד ברקע: זה חימם את המעבד, ובלפטופ זה גם לוקח הספק מהכרטיס (קיבל בממוצע {m.GpuPowerLimitAvg:0}W). מעכשיו מצב משחק מגביל תוכנה כזו לליבה אחת.",
-                $"{AppName(hog.Name)} took {hog.CpuPct:0}% of the CPU in the background: that heated the CPU, and on a laptop it also takes power from the GPU (it averaged {m.GpuPowerLimitAvg:0} W). From now on Game Mode holds an app like this to one core."));
+            parts.Add(L($"{AppName(hog.Name)} לקח {hog.CpuPct:0}% מהמעבד ברקע: זה חימם את המעבד, ובלפטופ זה גם לוקח הספק מהכרטיס (קיבל בממוצע {m.GpuPowerLimitAvg:0}W).",
+                $"{AppName(hog.Name)} took {hog.CpuPct:0}% of the CPU in the background: that heated the CPU, and on a laptop it also takes power from the GPU (it averaged {m.GpuPowerLimitAvg:0} W).")
+                + (NowTamed(hog)
+                    ? L(" מעכשיו מצב משחק מגביל תוכנה כזו לליבה אחת.", " From now on Game Mode holds an app like this to one core.")
+                    : hog.OutOfReach == true
+                        ? L(" זה חלק מ-Windows או רץ תחת משתמש אחר, ו-BoostOS לא נוגע בזה.", " It's part of Windows or runs as another user, and BoostOS doesn't touch that.")
+                        : L(" מצב משחק לא נוגע בה, אז כדאי לסגור אותה לפני משחק.", " Game Mode doesn't touch it, so close it before playing.")));
         if (PowerCheck.GpuBelowFullPower(m.GpuPowerLimitAvg, m.GpuPowerDefault, m.GpuPowerMax) == true)
             parts.Add(L($"הכרטיס קיבל רק {m.GpuPowerLimitAvg:0}W מתוך {m.GpuPowerMax:0}W, כלומר הלפטופ לא היה במצב Performance ב-Control Center.",
                 $"The GPU only got {m.GpuPowerLimitAvg:0} of {m.GpuPowerMax:0} W, so the laptop wasn't in Performance mode in Control Center."));
